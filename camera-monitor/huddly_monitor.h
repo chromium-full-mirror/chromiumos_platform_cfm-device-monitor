@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <sys/types.h>
 
+#include <base/files/scoped_file.h>
 #include <base/time/time.h>
 #include <dbus/bus.h>
 #include <dbus/object_proxy.h>
@@ -49,7 +50,8 @@ class HuddlyMonitor : public AbstractMonitor {
   void LogTemperature();
   void LogCameraInfo();
 
-  FILE *klog_pipe_;
+  base::ScopedFD klog_fd_;
+  std::string last_klog_error_;
   const std::string error_matcher_;
   const std::string error_exception_;
   scoped_refptr<dbus::Bus> bus_ = nullptr;
