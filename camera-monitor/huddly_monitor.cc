@@ -13,6 +13,7 @@
 #include <base/time/time.h>
 #include <dbus/message.h>
 #include <dbus/permission_broker/dbus-constants.h>
+#include <fcntl.h>
 
 #include <fstream>
 #include <functional>
@@ -33,6 +34,7 @@ namespace huddly_monitor {
 
 namespace {
 
+const char kKmsgPath[] = "/dev/kmsg";
 const char kError[] = "uvcvideo: Failed";
 const char kErrorException[] = "uvcvideo: Failed to resubmit video URB";
 const float kMaxCurrent = 0.75f;
@@ -42,29 +44,38 @@ const float kMaxChipTemperature = 110.0f;
 const float kMaxBoardTemperature = 85.0f;
 }  // namespace
 
-// TODO(felixe): Using popen() to get a FILE* here and then using fileno() is
-// not safe. Rewrite this to use base/process/launch.h.
+// Opens /dev/kmsg at the start of the ring buffer (matching dmesg -w) so
+// early-boot camera errors logged before daemon startup are still caught.
 HuddlyMonitor::HuddlyMonitor(bool init_wait_val, uint32_t sleep_time)
     : AbstractMonitor(init_wait_val, sleep_time),
-      klog_pipe_(popen("dmesg -w --level=err", "r")), error_matcher_(kError),
+      klog_fd_(open(kKmsgPath, O_RDONLY | O_CLOEXEC)),
+      error_matcher_(kError),
       error_exception_(kErrorException) {
+  if (!klog_fd_.is_valid()) {
+    PLOG(ERROR) << "Failed to open " << kKmsgPath;
+    last_klog_error_ = "Kernel log fd is invalid";
+  }
   camera_ = std::make_unique<cfm::uvc::HuddlyGoDevice>(
       cfm::uvc::kHuddlyVendorId, cfm::uvc::kHuddlyProductId);
 }
 
 HuddlyMonitor::~HuddlyMonitor() {
-  pclose(klog_pipe_);
   camera_->CloseDevice();
 }
 
 bool HuddlyMonitor::VitalsExist() {
   std::string msg = "";
 
-  bool found_error =
-      LookForErrorBlocking(error_matcher_, error_exception_, klog_pipe_, &msg);
+  bool found_error = LookForErrorBlocking(error_matcher_, error_exception_,
+                                          klog_fd_.get(), &msg);
 
   if (!msg.empty()) {
-    LOG(ERROR) << "Failed trying to monitor camera. " << msg;
+    if (msg != last_klog_error_) {
+      LOG(ERROR) << "Failed trying to monitor camera. " << msg;
+      last_klog_error_ = msg;
+    }
+  } else {
+    last_klog_error_.clear();
   }
 
   return !found_error;
@@ -220,11 +231,11 @@ bool HuddlyMonitor::Respond() {
     std::string board = base::SysInfo::GetLsbReleaseBoard();
     if (base::StartsWith(board, "guado", base::CompareCase::SENSITIVE)) {
       LOG(INFO) << "Hard reset through hotplugging guado.";
-      result = HotplugDeviceGuado(kHuddlyVid, kHuddlyPid, klog_pipe_);
+      result = HotplugDeviceGuado(kHuddlyVid, kHuddlyPid, klog_fd_.get());
     } else if (base::StartsWith(board, "fizz", base::CompareCase::SENSITIVE)) {
       LOG(INFO) << "Hard reset through power cycling port for fizz.";
       result = PowerCycleUsbPort(kHuddlyVid, kHuddlyPid, kPowerCycleDelay);
-      ConsumeAndDiscardInput(klog_pipe_);
+      ConsumeAndDiscardInput(klog_fd_.get());
     } else {
       LOG(WARNING) << "Unrecognized board type";
       result = false;

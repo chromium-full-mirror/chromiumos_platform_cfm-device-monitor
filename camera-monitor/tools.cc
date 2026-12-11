@@ -5,74 +5,136 @@
 #include "cfm-device-monitor/camera-monitor/tools.h"
 
 #include <base/files/file_util.h>
+#include <base/functional/function_ref.h>
 #include <base/logging.h>
+#include <base/posix/safe_strerror.h>
+#include <base/strings/strcat.h>
+#include <base/strings/string_number_conversions.h>
 #include <base/threading/platform_thread.h>
 #include <base/time/time.h>
-#include <poll.h>
+#include <errno.h>
 #include <unistd.h>
 
-#include <fstream>
-#include <iostream>
-#include <sstream>
 #include <string>
+#include <string_view>
 
 namespace huddly_monitor {
 
 namespace {
 
-const base::TimeDelta kHotplugSleepTime =
-    base::Milliseconds(200);
-const uint8_t kBufLength = 100;
+const base::TimeDelta kHotplugSleepTime = base::Milliseconds(200);
+// Kernel v6.6 caps /dev/kmsg records at PRINTK_MESSAGE_MAX (2048 bytes);
+// 8192 bytes also covers legacy CONSOLE_EXT_LOG_MAX on older kernels so
+// devkmsg_read() never fails with EINVAL and drops a record.
+constexpr size_t kKmsgBufSize = 8192;
+constexpr unsigned int kKmsgLevelMask = 0x7;
 
-}  // namespace
+bool LookForErrorBlockingImpl(
+    const std::string& error_key,
+    const std::string& error_exception,
+    base::FunctionRef<ssize_t(char*, size_t)> read_fn,
+    std::string* err_msg) {
+  char buffer[kKmsgBufSize];
+  while (true) {
+    ssize_t read_result = read_fn(buffer, sizeof(buffer));
+    if (read_result < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EPIPE) {
+        // Ring buffer messages were overwritten; the kernel resets the read
+        // position to the next valid record so we can continue reading.
+        VLOG(1) << "Kernel log ring buffer overrun; continuing from next "
+                   "available record.";
+        continue;
+      }
+      *err_msg = base::StrCat(
+          {"Reading kernel log failed: ", base::safe_strerror(errno)});
+      return false;
+    }
+    if (read_result == 0) {
+      return false;
+    }
 
-void ConsumeAndDiscardInput(FILE *stream) {
-  char buffer[kBufLength];
-  int fd = fileno(stream);
-
-  base::TimeTicks start_time = base::TimeTicks::Now();
-  while (base::TimeTicks::Now() - start_time < kHotplugSleepTime) {
-    struct pollfd fds = { fd, POLLIN, 0 };
-
-    if (poll(&fds, 1, 100) && (fds.revents & POLLIN)) {
-      HANDLE_EINTR(read(fd, buffer, kBufLength));
+    std::string_view record(buffer, static_cast<size_t>(read_result));
+    if (MatchKmsgRecord(record, kKmsgLogErr, error_key, error_exception)) {
+      return true;
     }
   }
 }
 
-bool LookForErrorBlocking(const std::string &error_key,
-                          const std::string &error_exception,
-                          FILE *pipe,
-                          std::string *err_msg) {
-  char buffer[kBufLength];
-  std::string logs = "";
-  if (!pipe) {
-    *err_msg = "Opening pipe failed";
+}  // namespace
+
+void ConsumeAndDiscardInput(int fd) {
+  // Always hold for kHotplugSleepTime (200ms) because HotplugDeviceGuado
+  // relies on this sleep to keep USB VBUS powered off even if |fd| is invalid.
+  base::PlatformThread::Sleep(kHotplugSleepTime);
+  // /dev/kmsg implements lseek(0, SEEK_END) by jumping the reader's sequence
+  // cursor to the next unread record, discarding all earlier messages without
+  // having to read them out.
+  if (fd >= 0 && lseek(fd, 0, SEEK_END) < 0) {
+    PLOG(WARNING) << "Failed to seek kernel log to end";
+  }
+}
+
+bool MatchKmsgRecord(std::string_view record,
+                     int max_level,
+                     std::string_view error_key,
+                     std::string_view error_exception) {
+  if (error_key.empty()) {
     return false;
   }
-  int fd = fileno(pipe);
-
-  while (true) {
-    memset(buffer, 0, kBufLength);
-    // Use read so that fetched lines are not buffered. Newlines will not be
-    // handled properly after a match but this should be OK as the rest of the
-    // stream is consumed and discarded when this happens.
-    ssize_t read_result = HANDLE_EINTR(read(fd, buffer, kBufLength));
-
-    if (read_result > 0)
-      logs.append(buffer, 0, read_result);
-    else
-      break;
-
-    if (logs.rfind(error_key) != std::string::npos) {
-      // TODO(felixe): Remove risk of matching |error_key| but not
-      // |error_exception| if read() breaks the line at an unlucky place.
-      return error_exception.empty() ||
-             logs.rfind(error_exception) == std::string::npos;
-    }
+  // /dev/kmsg record format:
+  //   <prio>,<seq>,<timestamp_us>,<flags>[,<caller>];<message>\n[ <dict>\n...]
+  size_t comma = record.find(',');
+  size_t semicolon = record.find(';');
+  if (comma == std::string_view::npos || semicolon == std::string_view::npos ||
+      comma > semicolon) {
+    return false;
   }
 
-  return false;
+  unsigned int prio = 0;
+  if (!base::StringToUint(record.substr(0, comma), &prio)) {
+    return false;
+  }
+  if (static_cast<int>(prio & kKmsgLevelMask) > max_level) {
+    return false;
+  }
+
+  std::string_view message = record.substr(semicolon + 1);
+  size_t newline = message.find('\n');
+  if (newline != std::string_view::npos) {
+    message = message.substr(0, newline);
+  }
+
+  if (message.find(error_key) == std::string_view::npos) {
+    return false;
+  }
+  return error_exception.empty() ||
+         message.find(error_exception) == std::string_view::npos;
+}
+
+bool LookForErrorBlockingForTesting(
+    const std::string& error_key,
+    const std::string& error_exception,
+    base::FunctionRef<ssize_t(char*, size_t)> read_fn,
+    std::string* err_msg) {
+  return LookForErrorBlockingImpl(error_key, error_exception, read_fn, err_msg);
+}
+
+bool LookForErrorBlocking(const std::string& error_key,
+                          const std::string& error_exception,
+                          int fd,
+                          std::string* err_msg) {
+  if (fd < 0) {
+    *err_msg = "Kernel log fd is invalid";
+    return false;
+  }
+
+  return LookForErrorBlockingImpl(
+      error_key, error_exception,
+      [fd](char* buf, size_t len) -> ssize_t { return read(fd, buf, len); },
+      err_msg);
 }
 
 uint32_t GetGpioNumGuado(uint8_t bus_num, uint8_t port_num) {
@@ -144,7 +206,7 @@ bool GetDevice(uint16_t vid, uint16_t pid, libusb_device **device,
   return *device != nullptr;
 }
 
-bool HotplugDeviceGuado(uint16_t vid, uint16_t pid, FILE* stream) {
+bool HotplugDeviceGuado(uint16_t vid, uint16_t pid, int klog_fd) {
   // Guado uses /sys/class/gpio/* to control VBUS power to the USB ports.
   libusb_device *huddly = nullptr;
   std::string err_msg = "";
@@ -181,7 +243,7 @@ bool HotplugDeviceGuado(uint16_t vid, uint16_t pid, FILE* stream) {
 
   // Consume and discard all further input to avoid triggering restarts for
   // things that happened before the power down.
-  ConsumeAndDiscardInput(stream);
+  ConsumeAndDiscardInput(klog_fd);
 
   // Bring back power going to gpio.
   toggle = "1";
